@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              window.parent.postMessage({
+                type: 'screenshotData',
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Highway 1 Day Trip</title>
+<style>
+:root{--bg:#f7f2eb;--panel:#fffdf9;--line:#e8ddd2;--ink:#3a2b26;--muted:#8c7f77;--blue:#6aa7d9;--teal:#61b6c5;--green:#83b46d;--gold:#e7b446;--orange:#db8b57;--red:#c96a63;--purple:#a88ac4;--rose:#ee9aa6;--shadow:0 18px 45px rgba(101,79,68,.09);--serif:Georgia,"Times New Roman",serif;--sans:Inter,system-ui,-apple-system,sans-serif}
+*{box-sizing:border-box;margin:0}button{font:inherit;border:none}html{scroll-behavior:smooth}
+html,body{background:radial-gradient(circle at 15% 15%,rgba(255,255,255,.5),transparent 26%),radial-gradient(circle at 90% 8%,rgba(255,235,220,.7),transparent 24%),var(--bg);color:var(--ink);font-family:var(--sans)}
+.app{width:min(1380px,calc(100% - 24px));margin:12px auto 22px;background:linear-gradient(180deg,#fffdfa,#faf5ef);border:1px solid var(--line);border-radius:36px;box-shadow:0 20px 60px rgba(92,72,62,.08);overflow:hidden}
+.bb{height:52px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:center;gap:10px;background:rgba(252,250,247,.7);color:#7f756d;font-size:14px;position:relative}
+.dots{position:absolute;left:22px;display:flex;gap:9px}.dots span{width:14px;height:14px;border-radius:50%;box-shadow:inset 0 1px 1px rgba(255,255,255,.6),0 1px 1px rgba(0,0,0,.06)}.dr{background:#f56f63}.dy{background:#f2be4d}.dg{background:#83c85b}
+.main{display:grid;grid-template-columns:108px 1fr 310px;gap:16px;padding:18px}
+.side{display:flex;flex-direction:column;align-items:center;gap:12px;padding:4px 0}
+.logo{width:68px;height:68px;border-radius:50%;background:linear-gradient(180deg,#f5b879,var(--orange));color:white;display:grid;place-items:center;font-family:var(--serif);font-size:20px;font-weight:700;box-shadow:0 10px 20px rgba(219,139,87,.22);margin-bottom:6px}
+.nb{width:90px;border-radius:16px;padding:12px 6px;display:grid;justify-items:center;gap:5px;color:#5f5149;cursor:pointer;background:transparent;transition:.15s}.nb:hover{background:rgba(255,255,255,.5)}.nb.on{background:#fff1e7;border:1px solid #f0d2bc;color:#b96f42}.nb .ico{font-size:18px}.nb .lbl{font-size:12px;font-weight:700}
+.side-art{margin-top:auto;width:80px;opacity:.85}
+.center{display:flex;flex-direction:column;gap:14px}
+.hero{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.hero h1{font-family:var(--serif);font-size:28px;font-weight:500;line-height:1.15}.hero h1 .sp{color:#e7b35e;font-size:18px;margin-left:4px}
+.meta{margin-top:8px;display:flex;gap:8px;color:#51443c;font-size:14px;font-weight:600}.meta .m{color:#8a7c73}
+.acts{display:flex;gap:8px;flex-shrink:0}
+.pill{height:40px;padding:0 16px;border-radius:14px;border:1px solid var(--line);background:rgba(255,255,255,.72);color:#3f302b;font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;box-shadow:0 6px 14px rgba(0,0,0,.03)}.pill.sv{background:#fff1e7;border-color:#f0d2bc;color:#895234}
+.mc{background:linear-gradient(180deg,#fffdfa,#fbf7f2);border:1px solid var(--line);border-radius:24px;box-shadow:var(--shadow);padding:10px}
+.mi{position:relative;aspect-ratio:5/3;border:1px solid #efe5db;border-radius:20px;overflow:hidden;background:#fbf7f2}
+.mi svg.bg{position:absolute;inset:0;width:100%;height:100%}
+.pin{position:absolute;transform:translate(-50%,-50%);cursor:pointer;z-index:5;display:flex;align-items:center;gap:7px;background:0;padding:0;text-align:left;transition:.18s;user-select:none}
+.pin:hover{transform:translate(-50%,-50%) scale(1.05)}.pin.on .bdg{transform:scale(1.12);box-shadow:0 8px 18px rgba(0,0,0,.14)}.pin.lf{flex-direction:row-reverse;text-align:right}
+.iw{width:58px;height:46px;display:flex;align-items:center;justify-content:center;flex-shrink:0;filter:drop-shadow(0 3px 5px rgba(0,0,0,.04))}.iw svg{width:100%;height:100%;overflow:visible}
+.bdg{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;color:white;font-weight:700;font-size:17px;border:3px solid rgba(255,255,255,.9);box-shadow:0 6px 10px rgba(0,0,0,.08);transition:.18s;flex-shrink:0}
+.pt{font-family:var(--serif);color:#322520;font-size:16px;line-height:1.1;text-shadow:0 1px 0 rgba(255,255,255,.7);min-width:60px}
+.ptm{display:block;margin-top:3px;font-family:var(--sans);font-size:11px;font-weight:700}
+.det{background:linear-gradient(180deg,#fffdfa,#fbf7f2);border:1px solid var(--line);border-radius:24px;box-shadow:var(--shadow);padding:16px;display:flex;flex-direction:column;gap:8px}
+.dt{display:flex;align-items:center;justify-content:space-between}.dn{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;color:white;font-size:20px;font-weight:700;border:3px solid rgba(255,255,255,.85);box-shadow:0 6px 12px rgba(0,0,0,.08)}.dc{font-size:26px;color:#665850;cursor:pointer;line-height:1}
+.di{height:90px;display:flex;align-items:center;justify-content:center}.di svg{width:120px;height:auto;overflow:visible;filter:drop-shadow(0 4px 8px rgba(0,0,0,.04))}
+.dd-t{font-family:var(--serif);font-size:20px;font-weight:500;line-height:1.15}
+.dd-tm{font-size:13px;font-weight:700;color:var(--orange)}
+.dd-d{color:#564a43;font-size:14px;line-height:1.55}
+.dd-dash{border-top:2px dashed #f0d2bc}
+.how-box{border:1px solid var(--line);background:rgba(255,255,255,.6);border-radius:12px;padding:8px 10px;margin-bottom:4px}
+.how-box strong{display:block;font-size:11px;color:var(--muted);margin-bottom:3px;font-weight:800}
+.how-box p{color:#564a43;font-size:12px;line-height:1.45}
+.dd-sec{font-weight:800;font-size:13px;color:#342722;margin:2px 0 4px}
+.cks{display:grid;gap:6px}
+.ck{display:flex;gap:8px;font-size:13px;color:#564a43;align-items:center;cursor:pointer;user-select:none}.ck:hover{opacity:.8}.ck.done{opacity:.45}.ck.done span:last-child{text-decoration:line-through}
+.bx{width:16px;height:16px;border:2px solid #d9cabd;border-radius:4px;background:#fffdf9;flex-shrink:0}.ck.done .bx{background:var(--green);border-color:var(--green)}
+.add-btn{display:block;width:100%;padding:5px;border:1px dashed var(--line);border-radius:8px;background:transparent;color:var(--muted);font-size:11px;cursor:pointer;margin-top:4px;transition:.15s}.add-btn:hover{background:rgba(219,139,87,.05);border-color:var(--orange)}
+.nb-box{border:1px solid #f0d2bc;background:#fff5f0;border-radius:14px;padding:10px;margin-top:2px}.nb-box strong{display:block;font-size:12px;margin-bottom:3px}.nb-box p{color:#4d413a;font-size:13px;line-height:1.5}
+.eh{color:var(--muted);font-size:9px;font-weight:600;opacity:.5}
+[contenteditable]{outline:none;border-radius:4px;transition:background .15s}[contenteditable]:hover{background:rgba(219,139,87,.05)}[contenteditable]:focus{background:rgba(219,139,87,.1);box-shadow:0 0 0 2px rgba(219,139,87,.2)}
+.bot{display:grid;grid-template-columns:1fr 190px;gap:14px;padding:0 18px 20px;align-items:start}
+.it-t{font-family:var(--serif);font-size:18px;margin:0 0 10px 2px}.it-t .deco{color:#987c88;font-size:16px;margin-left:6px}
+.tl{display:grid;grid-template-columns:repeat(5,1fr);gap:4px}
+.tc{border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.6);padding:6px 4px;display:flex;flex-direction:column;align-items:center;gap:4px;cursor:pointer;transition:.18s;text-align:center}.tc:hover{background:white;transform:translateY(-2px)}.tc.on{border-color:#f0d2bc;background:#fff6f0}
+.mn{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;color:white;font-weight:700;font-size:12px;border:2px solid rgba(255,255,255,.9)}
+.mi-ico{height:30px;display:grid;place-items:center}.mi-ico svg{width:30px;height:24px;overflow:visible}
+.mi-nm{font-family:var(--serif);font-size:11px;line-height:1.15;min-height:24px}.mi-tm{font-size:10px;font-weight:700}
+.conn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;font-size:8px;color:var(--muted);font-weight:800}.conn svg{width:14px;height:14px}
+.leg{border:1px solid var(--line);border-radius:18px;background:rgba(255,255,255,.6);box-shadow:var(--shadow);padding:12px}
+.leg h3{font-family:var(--serif);font-size:14px;margin:0 0 8px}.leg h3 .sp{color:#e7b35e;font-size:12px}
+.lg{display:grid;gap:6px}.li{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;color:#5c5048}
+.sw{width:22px;height:3px;border-radius:99px;flex-shrink:0}.sw.da{height:0;border-top:2px dashed var(--purple)}
+@media(max-width:1100px){#infoArea .it-t+div{grid-template-columns:1fr!important}.main{grid-template-columns:1fr}.side{flex-direction:row;overflow-x:auto;padding:8px 12px}.bot{grid-template-columns:1fr}.tl{grid-template-columns:repeat(3,1fr)}.mi{aspect-ratio:4/3}}
+@media(max-width:560px){.main{padding:10px}.hero h1{font-size:22px}.tl{grid-template-columns:repeat(2,1fr)}.mi{aspect-ratio:3/4}.mc{padding:6px}.pt{display:none}.bdg{width:24px;height:24px;font-size:13px}.iw{width:38px;height:30px}}
+.save-float{position:fixed;bottom:20px;right:20px;z-index:99;padding:10px 18px;border-radius:14px;border:1px solid var(--line);background:rgba(255,255,255,.92);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,.1);cursor:pointer;font-weight:700;font-size:13px;color:#895234;display:flex;align-items:center;gap:6px;transition:.15s}
+.save-float:hover{transform:translateY(-2px);box-shadow:0 12px 30px rgba(0,0,0,.14)}
+.save-float svg{width:16px;height:16px}
+.save-toast{position:fixed;bottom:70px;right:20px;z-index:99;padding:8px 16px;border-radius:10px;background:#382a24;color:white;font-size:13px;font-weight:700;opacity:0;transition:opacity .2s;pointer-events:none}
+.save-toast.show{opacity:1}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<div class="app">
+<div class="bb"><div class="dots"><span class="dr"></span><span class="dy"></span><span class="dg"></span></div>highway1-trip.app/share</div>
+<div class="main">
+<aside class="side">
+<div class="logo">H1</div>
+<button class="nb on" data-scroll="mapArea"><span class="ico">🗺</span><span class="lbl">Map</span></button>
+<button class="nb" data-scroll="tlArea"><span class="ico">🕐</span><span class="lbl">Timeline</span></button>
+<button class="nb" data-scroll="infoArea"><span class="ico">ℹ️</span><span class="lbl">Info</span></button>
+<svg class="side-art" viewBox="0 0 120 140" fill="none"><path d="M8 113 C26 95,45 101,62 88 C80 74,92 82,113 61" stroke="#d1c1b2" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="4 5"></path><path d="M24 100 C33 83,35 70,28 56 C45 61,57 55,63 39 C69 57,82 63,99 58 C87 73,90 88,102 102 C82 97,70 103,62 121 C55 103,42 96,24 100Z" stroke="#9bb58b" stroke-width="2.3" fill="rgba(155,181,139,.08)"></path><circle cx="24" cy="32" r="8" stroke="#dfc48a" stroke-width="2.3"></circle><path d="M24 17V9 M39 32H48 M9 32H0" stroke="#dfc48a" stroke-width="2" stroke-linecap="round"></path></svg>
+</aside>
+<section class="center" id="mapArea">
+<div class="hero"><div><h1>Highway 1 Day Trip<span class="sp"> ◇✧</span></h1><div class="meta">🚗 5/23<span class="m">·</span>9 stops<span class="m">·</span>LA → Big Sur → Santa Clara</div></div><div class="acts"><button class="pill sv">♡ Save</button><button class="pill">⚙ Share</button></div></div>
+<div class="mc"><div class="mi">
+<svg class="bg" viewBox="0 0 1000 600" preserveAspectRatio="none">
+<rect width="1000" height="600" fill="#fbf7f2"></rect>
+<path d="M720 580 C700 555,680 520,660 490 C630 445,580 405,480 365 C400 335,340 305,280 265 C230 230,190 205,150 180 C115 157,85 135,65 115 C45 93,30 70,20 45" fill="none" stroke="rgba(90,170,195,.35)" stroke-width="3" stroke-linecap="round"></path>
+<path d="M1000 0 L1000 600 L720 580 C700 555,680 520,660 490 C630 445,580 405,480 365 C400 335,340 305,280 265 C230 230,190 205,150 180 C115 157,85 135,65 115 C45 93,30 70,20 45 L0 0Z" fill="rgba(240,230,218,.4)"></path>
+<path d="M710 580 C690 553,670 518,650 488 C620 443,570 403,470 363 C390 333,330 303,270 263 C220 228,180 203,140 178 C105 155,75 133,55 113" fill="none" stroke="rgba(230,215,190,.4)" stroke-width="16" stroke-linecap="round"></path>
+<g fill="none" stroke="rgba(139,155,125,.15)" stroke-width="2.5" stroke-linecap="round"><path d="M440 235 L460 205 L480 230"></path><path d="M380 200 L395 175 L415 198"></path><path d="M310 165 L328 140 L345 163"></path></g>
+<text x="880" y="555" font-family="Georgia,serif" font-size="10" fill="rgba(80,62,52,.2)" font-weight="700" letter-spacing=".1em">LOS ANGELES</text>
+<text x="220" y="55" font-family="Georgia,serif" font-size="9" fill="rgba(80,62,52,.15)" font-weight="700" letter-spacing=".1em">MONTEREY</text>
+<text x="660" y="25" font-family="Georgia,serif" font-size="9" fill="rgba(80,62,52,.15)" font-weight="700" letter-spacing=".1em">SANTA CLARA</text>
+<text x="420" y="210" font-family="Georgia,serif" font-size="12" fill="rgba(58,90,85,.1)" font-weight="900" letter-spacing=".18em" transform="rotate(-42,420,210)">BIG SUR</text>
+<text x="60" y="400" font-family="Georgia,serif" font-size="13" fill="rgba(70,120,150,.08)" font-weight="900" letter-spacing=".2em" transform="rotate(-25,60,400)">PACIFIC OCEAN</text>
+<path d="M900 500 C860 485,810 462,750 445 C690 425,610 395,500 345 C460 325,420 300,380 275 C350 253,325 233,300 215 C270 195,245 180,220 165 C200 150,185 133,170 115" fill="none" stroke="rgba(255,255,255,.88)" stroke-width="14" stroke-linecap="round"></path>
+<path d="M900 500 C860 485,810 462,750 445" fill="none" stroke="var(--blue)" stroke-width="5" stroke-linecap="round"></path>
+<path d="M750 445 C690 425,610 395,500 345" fill="none" stroke="var(--teal)" stroke-width="5" stroke-linecap="round"></path>
+<path d="M500 345 C460 325,420 300,380 275" fill="none" stroke="var(--green)" stroke-width="5" stroke-linecap="round"></path>
+<path d="M380 275 C350 253,325 233,300 215" fill="none" stroke="var(--gold)" stroke-width="5" stroke-linecap="round"></path>
+<path d="M300 215 C270 195,245 180,220 165" fill="none" stroke="var(--orange)" stroke-width="5" stroke-linecap="round"></path>
+<path d="M220 165 C200 150,185 133,170 115" fill="none" stroke="var(--red)" stroke-width="5" stroke-linecap="round"></path>
+<path d="M170 115 C260 98,400 78,480 72 C520 68,545 72,560 82" fill="none" stroke="var(--purple)" stroke-width="5" stroke-linecap="round" stroke-dasharray="10 7"></path>
+<path d="M560 82 C610 65,660 50,720 40" fill="none" stroke="var(--orange)" stroke-width="5" stroke-linecap="round" stroke-dasharray="10 7"></path>
+</svg>
+<div id="pins"></div></div></div>
+</section>
+<aside class="det"><div class="dt"><div class="dn" id="dN" style="background: rgb(97, 182, 197);">2</div><span class="dc">×</span></div><div class="di" id="dI"><svg viewBox="0 0 90 70"><path d="M10 38c8-12 16-8 24 0s16 4 24-6 16 0 24 6" stroke="#61b6c5" stroke-width="3" fill="none" stroke-linecap="round"></path><path d="M10 50c8-10 16-6 24 2s16 2 24-6 16 2 24 6" stroke="#61b6c5" stroke-width="2.5" fill="none" stroke-linecap="round" opacity=".4"></path><circle cx="68" cy="18" r="10" fill="#fef3d6" stroke="#e7b446" stroke-width="2.2"></circle></svg></div><div class="dd-t" id="dT">Malibu Coast</div><div class="dd-tm" id="dTm">~6 AM (20 min)</div><p class="dd-d" id="dD"></p><div class="how-box"><strong>Getting There <span class="eh">editable</span></strong><p id="dHow" contenteditable="true">PCH north past Santa Monica&nbsp;→&nbsp;pull over at Point Dume or any safe coastal pullout</p></div><div class="dd-dash"></div><div class="dd-sec" id="dSec">Photo Spots 📷</div><div class="cks" id="dC"><div class="ck"><span class="bx"></span><span>Guardrail portrait with ocean behind</span></div><div class="ck"><span class="bx"></span><span>Leather jacket + sunglasses half-body</span></div><div class="ck"><span class="bx"></span><span>PCH car window video clip</span></div><div class="ck"><span class="bx"></span><span>Side profile looking out to sea</span></div></div><button class="add-btn" id="addCk">+ Add item</button><div class="nb-box"><strong>Notes <span class="eh">editable</span></strong><p id="dNt" contenteditable="true">If departure after 5:30, skip entirely and keep driving north.</p></div></aside>
+</div>
+<section class="bot" id="tlArea"><div><div class="it-t">Your Itinerary</div><div class="tl" id="tl"></div></div><aside class="leg"><h3>Legend<span class="sp"> ◇</span></h3><div class="lg"><div class="li"><span class="sw" style="background:var(--blue)"></span>City start</div><div class="li"><span class="sw" style="background:var(--teal)"></span>Coastal drive</div><div class="li"><span class="sw" style="background:var(--green)"></span>Big Sur scenery</div><div class="li"><span class="sw da"></span>Inland return</div><div class="li"><span class="sw" style="background:var(--orange)"></span>Dinner + Hotel</div></div></aside></section>
+<section class="bot" id="infoArea" style="margin-top:0"><div style="grid-column:1/-1"><div class="it-t">Trip Info</div>
+<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+<div class="leg"><h3>Stay + Dinner</h3><div style="font-size:12px;color:#5c5048;line-height:1.6" contenteditable="true"><strong>Lorien Apartments</strong><br>Santa Clara, Homestead Rd<br>Drop off luggage, quick reset<br><br><strong>Dinner:</strong> Dinner (TBD)<br><br><strong>Hotel:</strong> The Domain Hotel, Sunnyvale<br>Free parking, check in after dinner</div></div>
+<div class="leg"><h3>Driving + Signal</h3><div style="font-size:12px;color:#5c5048;line-height:1.6" contenteditable="true">Self-drive, full day<br><strong><br></strong><div><strong>Route:</strong> LA → PCH → US-101 → CA-1 → Big Sur → CA-68 inland → Santa Clara<br><strong><br></strong><div><strong>Gas:</strong> Fill up night before. Top off at Pismo. No stations for 60 mi between Ragged Point and Carmel<br><br>No cell signal for ~3 hrs through Big Sur<br>Download offline maps before leaving!</div></div></div></div>
+<div class="leg"><h3>Plan B</h3><div style="font-size:12px;color:#5c5048;line-height:1.6" contenteditable="true"><strong>If departure after 5:30:</strong> Skip Malibu<br><strong>If Pismo past 10:15:</strong> Skip Pfeiffer Beach<br><strong>If Pfeiffer parking &gt;10 min:</strong> Go straight to Bixby<br><strong>Hard rule:</strong> Leave Bixby by 3:15 PM<br><br><strong>Cut order:</strong><br>Malibu → Pfeiffer Beach → shorten Pismo → never cut Bixby Bridge<br><br><strong>Sunset:</strong> 5/23 Big Sur ~8:10 PM<br>Best light at Bixby: 3-4 PM</div></div>
+</div></div></section>
+</div>
+<button class="save-float" id="saveEditsBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>Save Edits</button>
+<div class="save-toast" id="saveToast">Saved!</div>
+<script>
+var IC={city:'<svg viewBox="0 0 90 70"><rect x="18" y="12" rx="8" ry="8" width="54" height="42" fill="#fffdf9" stroke="#6aa7d9" stroke-width="2.5"/><rect x="28" y="20" width="12" height="10" rx="3" fill="#d4eaf5" stroke="#6aa7d9" stroke-width="1.8"/><rect x="50" y="20" width="12" height="10" rx="3" fill="#d4eaf5" stroke="#6aa7d9" stroke-width="1.8"/><rect x="38" y="38" width="14" height="16" rx="3" fill="#d4eaf5" stroke="#6aa7d9" stroke-width="1.8"/><path d="M18 12 L45 2 L72 12" stroke="#6aa7d9" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>',wave:'<svg viewBox="0 0 90 70"><path d="M10 38c8-12 16-8 24 0s16 4 24-6 16 0 24 6" stroke="#61b6c5" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M10 50c8-10 16-6 24 2s16 2 24-6 16 2 24 6" stroke="#61b6c5" stroke-width="2.5" fill="none" stroke-linecap="round" opacity=".4"/><circle cx="68" cy="18" r="10" fill="#fef3d6" stroke="#e7b446" stroke-width="2.2"/></svg>',coffee:'<svg viewBox="0 0 90 70"><path d="M15 40h60v8a8 8 0 01-8 8H23a8 8 0 01-8-8V40z" fill="#fffdf9" stroke="#83b46d" stroke-width="2.5"/><path d="M15 40c0-14 13-24 30-24s30 10 30 24" fill="#e8f2e4" stroke="#83b46d" stroke-width="2.5"/><path d="M25 5c0 6 4 9 4 14M40 3c0 6 4 9 4 14M55 5c0 6 4 9 4 14" stroke="#83b46d" stroke-width="2" stroke-linecap="round" opacity=".4"/></svg>',mountain:'<svg viewBox="0 0 90 70"><path d="M5 60l20-40 10 18 15-35 15 35 10-22 15 44H5z" fill="#e8f4e8" stroke="#83b46d" stroke-width="2.5" stroke-linejoin="round"/><path d="M5 60H85" stroke="#83b46d" stroke-width="2.5" stroke-linecap="round"/></svg>',drop:'<svg viewBox="0 0 90 70"><path d="M45 8 C45 8,70 30,70 45 C70 58,58 65,45 65 C32 65,20 58,20 45 C20 30,45 8,45 8Z" fill="rgba(74,169,198,.12)" stroke="#4aa9c6" stroke-width="2.5"/><path d="M32 48c0 7,5.8 12,13 12s13-5,13-12" stroke="#4aa9c6" stroke-width="2" opacity=".4"/></svg>',rock:'<svg viewBox="0 0 90 70"><path d="M8 58 L22 28 L32 42 L45 12 L58 42 L68 25 L82 58Z" fill="#fef0ee" stroke="#c96a63" stroke-width="2.5" stroke-linejoin="round"/><path d="M5 58H85" stroke="#c96a63" stroke-width="2.5" stroke-linecap="round"/></svg>',bridge:'<svg viewBox="0 0 100 70"><path d="M5 55h90" stroke="#a88ac4" stroke-width="3" stroke-linecap="round"/><path d="M20 55V22a25 25 0 0150 0v33" fill="rgba(168,138,196,.06)" stroke="#a88ac4" stroke-width="2.5"/><path d="M20 22V8 M70 22V8" stroke="#a88ac4" stroke-width="3" stroke-linecap="round"/><path d="M20 8 C35 3,55 3,70 8" stroke="#a88ac4" stroke-width="2.5" fill="none"/></svg>',home:'<svg viewBox="0 0 90 70"><path d="M10 35l35-25 35 25v25a3 3 0 01-3 3H13a3 3 0 01-3-3V35z" fill="#fffdf9" stroke="#6aa7d9" stroke-width="2.5"/><rect x="30" y="42" width="18" height="18" rx="3" fill="#d4eaf5" stroke="#6aa7d9" stroke-width="2"/><circle cx="45" cy="34" r="4" fill="#6aa7d9" stroke="none"/></svg>',dinner:'<svg viewBox="0 0 90 70"><ellipse cx="45" cy="38" rx="32" ry="16" fill="#fffdf9" stroke="#db8b57" stroke-width="2.5"/><path d="M30 12v16M45 8v22M60 12v16" stroke="#db8b57" stroke-width="2.5" stroke-linecap="round" opacity=".45"/></svg>',car:'<svg viewBox="0 0 24 24" fill="none" stroke="#c96a63" stroke-width="2" stroke-linecap="round"><rect x="2" y="9" width="20" height="7" rx="2.5"/><path d="M5 9l2-4h10l2 4"/><circle cx="7" cy="16" r="1.8"/><circle cx="17" cy="16" r="1.8"/></svg>'};
+var S=[{"id":1,"n":"Downtown LA","x":900,"y":500,"s":"l","c":"#6aa7d9","i":"city","t":"~5 AM","d":"Start","dr":"1hr","how":"S Hope St north to US-101 N → exit CA-1 N toward Malibu","sec":"Departure Checklist ✅","ck":["Gas tank full (no stops until Pismo)","Offline maps downloaded (no signal in Big Sur)","Snacks + water (4hrs no stops in Big Sur)","Phone charged + car charger ready"],"nt":"Leave before 5 AM. After 5:30, skip Malibu."},{"id":2,"n":"Malibu Coast","x":750,"y":445,"s":"l","c":"#61b6c5","i":"wave","t":"~6 AM","d":"20 min","dr":"3hr","how":"PCH north past Santa Monica → pull over at Point Dume or any safe coastal pullout","sec":"Photo Spots 📷","ck":["Guardrail portrait with ocean behind","Leather jacket + sunglasses half-body","PCH car window video clip","Side profile looking out to sea"],"nt":"If departure after 5:30, skip entirely and keep driving north."},{"id":3,"n":"Pismo Beach Pier","x":500,"y":345,"s":"r","c":"#83b46d","i":"coffee","t":"~9 AM","d":"45 min","dr":"1.5hr","how":"Continue US-101 N → past Santa Barbara and SLO → exit at Pismo Beach","sec":"Rest Stop ☕","ck":["Restroom (next one not until Ragged Point)","Coffee + snack","Gas up (60 mi no stations after Ragged Point)","Confirm next stop navigation"],"nt":"Leave by 9:45. After 10:15 means skip Pfeiffer Beach."},{"id":4,"n":"Ragged Point","x":380,"y":275,"s":"r","c":"#e7b446","i":"mountain","t":"~11:45 AM","d":"20 min","dr":"50m","how":"From SLO take CA-1 N into Big Sur, pass Hearst Castle (don't stop), Ragged Point Inn on the left","sec":"Photo Spots 📷","ck":["Ocean cliff wide panorama","Highway 1 curve overlook","Wind-blown jacket motion shot","Road trip poster-style full body"],"nt":"View stop only, don't eat here. Leave within 20 minutes."},{"id":5,"n":"McWay Falls","x":300,"y":215,"s":"r","c":"#db8b57","i":"drop","t":"~1 PM","d":"20 min","dr":"15m","how":"Continue CA-1 N → look for brown sign: Julia Pfeiffer Burns State Park, small parking lot on left","sec":"Photo Spots 📷","ck":["2-3x zoom waterfall shot","Turquoise cove panorama","Profile shot looking toward cove","Water color contrast close-up"],"nt":"Roadside viewpoint, no trail. 15-20 minutes."},{"id":6,"n":"Pfeiffer Beach","x":220,"y":165,"s":"l","c":"#c96a63","i":"rock","t":"~1:45 PM","d":"30 min","dr":"30m","how":"Right off CA-1 onto Sycamore Canyon Rd (unsigned, easy to miss) → narrow 2mi road to beach lot","sec":"Photo Spots 📷","ck":["Keyhole Rock arch wide shot","Purple sand close-up","Backlit silhouette","Safe-distance wave shot"],"nt":"If parking wait >10 min, skip and go to Bixby. Watch for sneaker waves!"},{"id":7,"n":"Bixby Bridge","x":170,"y":115,"s":"r","c":"#a88ac4","i":"bridge","t":"~3 PM","d":"20 min","dr":"2hr","how":"Continue CA-1 N → (bridge is unmistakable) →  Park at gravel pullout on north side, walk back for south-facing shot","sec":"Photo Spots 📷","ck":["Bridge + coastline panorama (shoot south)","Person foreground + bridge behind","Leather jacket + wind editorial","Car + bridge road trip shot"],"nt":"Hard rule: leave by 3:15 PM! Don't add Carmel or 17-Mile Drive. Take CA-68 inland."},{"id":8,"n":"Lorien Apartments","x":560,"y":82,"s":"r","c":"#6aa7d9","i":"home","t":"~5:30 PM","d":"Arrival","dr":"10m","how":"From Bixby: CA-1 N to CA-68 E (toward Salinas) → then US-101 N to Santa Clara, ~2 hrs","sec":"Arrival Checklist 🏠","ck":["Let the dog out + water","Quick outfit refresh","Plug in phone to charge","Confirm dinner reservation"],"nt":"Don't take Highway 1 to Santa Cruz. Inland via CA-68 is faster."},{"id":9,"n":"Dinner + Hotel","x":720,"y":40,"s":"l","c":"#db8b57","i":"dinner","t":"~6:30 PM","d":"Dinner + check-in","dr":null,"how":"Lorien → navigate to restaurant →  Domain Hotel ","sec":"Evening To-Do 🌙","ck":["Restaurant photo","Group photo at dinner","Hotel check-in confirmed","Set alarm (Tahoe tomorrow)"],"nt":"Restaurant TBD. Rest up after dinner — 4hr drive to Tahoe tomorrow."}];[
+{id:1,n:"Downtown LA",x:900,y:500,s:"l",c:"#6aa7d9",i:"city",t:"~5 AM",d:"Start",dr:"1hr",how:"S Hope St north to US-101 N, exit CA-1 N toward Malibu",sec:"Departure Checklist ✅",ck:["Gas tank full (no stops until Pismo)","Offline maps downloaded (no signal in Big Sur)","Snacks + water (4hrs no stops in Big Sur)","Phone charged + car charger ready"],nt:"Leave before 5 AM. After 5:30, skip Malibu."},
+{id:2,n:"Malibu Coast",x:750,y:445,s:"l",c:"#61b6c5",i:"wave",t:"~6 AM",d:"20 min",dr:"3hr",how:"PCH north past Santa Monica, pull over at Point Dume or any safe coastal pullout",sec:"Photo Spots 📷",ck:["Guardrail portrait with ocean behind","Leather jacket + sunglasses half-body","PCH car window video clip","Side profile looking out to sea"],nt:"If departure after 5:30, skip entirely and keep driving north."},
+{id:3,n:"Pismo Beach Pier",x:500,y:345,s:"r",c:"#83b46d",i:"coffee",t:"~9 AM",d:"45 min",dr:"1.5hr",how:"Continue US-101 N past Santa Barbara and SLO, exit at Pismo Beach",sec:"Rest Stop ☕",ck:["Restroom (next one not until Ragged Point)","Coffee + snack","Gas up (60 mi no stations after Ragged Point)","Confirm next stop navigation"],nt:"Leave by 9:45. After 10:15 means skip Pfeiffer Beach."},
+{id:4,n:"Ragged Point",x:380,y:275,s:"r",c:"#e7b446",i:"mountain",t:"~11:45 AM",d:"20 min",dr:"50m",how:"From SLO take CA-1 N into Big Sur, pass Hearst Castle (don't stop), Ragged Point Inn on the left",sec:"Photo Spots 📷",ck:["Ocean cliff wide panorama","Highway 1 curve overlook","Wind-blown jacket motion shot","Road trip poster-style full body"],nt:"View stop only, don't eat here. Leave within 20 minutes."},
+{id:5,n:"McWay Falls",x:300,y:215,s:"r",c:"#db8b57",i:"drop",t:"~1 PM",d:"20 min",dr:"15m",how:"Continue CA-1 N, look for brown sign: Julia Pfeiffer Burns State Park, small lot on left",sec:"Photo Spots 📷",ck:["2-3x zoom waterfall shot","Turquoise cove panorama","Profile shot looking toward cove","Water color contrast close-up"],nt:"Roadside viewpoint, no trail. 15-20 minutes."},
+{id:6,n:"Pfeiffer Beach",x:220,y:165,s:"l",c:"#c96a63",i:"rock",t:"~1:45 PM",d:"30 min",dr:"30m",how:"Right off CA-1 onto Sycamore Canyon Rd (unsigned, easy to miss), narrow 2mi road to beach lot",sec:"Photo Spots 📷",ck:["Keyhole Rock arch wide shot","Purple sand close-up","Backlit silhouette","Safe-distance wave shot"],nt:"If parking wait >10 min, skip and go to Bixby. Watch for sneaker waves!"},
+{id:7,n:"Bixby Bridge",x:170,y:115,s:"r",c:"#a88ac4",i:"bridge",t:"~3 PM",d:"20 min",dr:"2hr",how:"Continue CA-1 N, bridge is unmistakable. Park at gravel pullout on north side, walk back for south-facing shot",sec:"Photo Spots 📷",ck:["Bridge + coastline panorama (shoot south)","Person foreground + bridge behind","Leather jacket + wind editorial","Car + bridge road trip shot"],nt:"Hard rule: leave by 3:15 PM! Don't add Carmel or 17-Mile Drive. Take CA-68 inland."},
+{id:8,n:"Lorien Apartments",x:560,y:82,s:"r",c:"#6aa7d9",i:"home",t:"~5:30 PM",d:"Arrival",dr:"10m",how:"From Bixby: CA-1 N to CA-68 E (toward Salinas), then US-101 N to Santa Clara, ~2 hrs",sec:"Arrival Checklist 🏠",ck:["Let the dog out + water","Quick outfit refresh","Plug in phone to charge","Confirm dinner reservation"],nt:"Don't take Highway 1 to Santa Cruz. Inland via CA-68 is faster."},
+{id:9,n:"Dinner + Hotel",x:720,y:40,s:"l",c:"#db8b57",i:"dinner",t:"~6:30 PM",d:"Dinner + check-in",dr:null,how:"From Lorien navigate to dinner restaurant (~10 min), after dinner The Domain Hotel (~5 min)",sec:"Evening To-Do 🌙",ck:["Restaurant photo","Group photo at dinner","Hotel check-in confirmed","Set alarm (Tahoe tomorrow)"],nt:"Restaurant TBD. Rest up after dinner — 4hr drive to Tahoe tomorrow."}
+];
+var sel=0,$=function(i){return document.getElementById(i)};
+var dN=$("dN"),dI=$("dI"),dT=$("dT"),dTm=$("dTm"),dD=$("dD"),dNt=$("dNt"),dC=$("dC"),dSec=$("dSec"),dHow=$("dHow"),addCk=$("addCk");
+var pins=$("pins"),tl=$("tl");
+function esc(v){return String(v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}
+S.forEach(function(s,i){var xp=(s.x/1000*100).toFixed(1),yp=(s.y/600*100).toFixed(1);pins.innerHTML+='<button class="pin'+(i===0?' on':'')+(s.s==='l'?' lf':'')+'" style="left:'+xp+'%;top:'+yp+'%" data-i="'+i+'"><span class="iw">'+IC[s.i]+'</span><span class="bdg" style="background:'+s.c+'">'+s.id+'</span><span class="pt">'+esc(s.n)+'<span class="ptm" style="color:'+s.c+'">'+esc(s.t)+'</span></span></button>'});
+S.forEach(function(s,i){tl.innerHTML+='<button class="tc'+(i===0?' on':'')+'" data-i="'+i+'"><span class="mn" style="background:'+s.c+'">'+s.id+'</span><span class="mi-ico">'+IC[s.i]+'</span><span class="mi-nm">'+esc(s.n)+'</span><span class="mi-tm" style="color:'+s.c+'">'+esc(s.t)+'</span></button>';if(s.dr&&i<S.length-1){tl.innerHTML+='<div class="conn">'+IC.car+'<br>'+esc(s.dr)+'</div>'}});
+pins.addEventListener("click",function(e){var b=e.target.closest(".pin");if(b)pk(+b.dataset.i)});
+tl.addEventListener("click",function(e){var b=e.target.closest(".tc");if(b)pk(+b.dataset.i)});
+dC.addEventListener("click",function(e){var c=e.target.closest(".ck");if(c)c.classList.toggle("done")});
+document.querySelectorAll(".nb").forEach(function(b){b.addEventListener("click",function(){document.querySelectorAll(".nb").forEach(function(n){n.classList.remove("on")});b.classList.add("on");var t=b.dataset.scroll;if(t){var el=$(t);if(el)el.scrollIntoView({behavior:"smooth",block:"start"})}})});
+addCk.addEventListener("click",function(){var item=prompt("Add item:");if(item&&item.trim()){dC.innerHTML+='<div class="ck"><span class="bx"></span><span>'+esc(item.trim())+'</span></div>'}});
+function saveEdits(){
+  var s=S[sel];if(!s)return;
+  s.how=dHow.textContent||s.how;s.nt=dNt.textContent||s.nt;
+  var items=[],states=[];
+  dC.querySelectorAll(".ck").forEach(function(el){var t=el.querySelector("span:last-child");if(t)items.push(t.textContent);states.push(el.classList.contains("done"))});
+  if(items.length)s.ck=items;s._done=states;
+  try{var e={};S.forEach(function(st,j){e[j]={how:st.how,nt:st.nt,ck:st.ck,_done:st._done||[]}});localStorage.setItem("hw1_en_edits",JSON.stringify(e))}catch(x){}
+}
+function loadEdits(){try{var e=JSON.parse(localStorage.getItem("hw1_en_edits")||"{}");Object.keys(e).forEach(function(k){var i=+k,d=e[k];if(S[i]){if(d.how)S[i].how=d.how;if(d.nt)S[i].nt=d.nt;if(d.ck&&d.ck.length)S[i].ck=d.ck;if(d._done)S[i]._done=d._done}})}catch(x){}}
+loadEdits();S.forEach(function(s){if(s._baked_done){s._done=s._baked_done;delete s._baked_done}});
+var _firstLoad=true;function pk(i){if(!_firstLoad)saveEdits();_firstLoad=false;sel=i;var s=S[i];dN.textContent=s.id;dN.style.background=s.c;dI.innerHTML=IC[s.i];dT.textContent=s.n;dTm.innerHTML=s.t+(s.d?" ("+esc(s.d)+")":"");dD.textContent=s.desc||"";dHow.textContent=s.how||"";dNt.textContent=s.nt;dSec.textContent=s.sec||"Photo Spots";var done=s._done||[];dC.innerHTML=s.ck.map(function(c,j){return'<div class="ck'+(done[j]?' done':'')+'"><span class="bx"></span><span>'+esc(c)+'</span></div>'}).join("");pins.querySelectorAll(".pin").forEach(function(b){b.classList.toggle("on",+b.dataset.i===i)});tl.querySelectorAll(".tc").forEach(function(b){b.classList.toggle("on",+b.dataset.i===i)})}
+pk(0);
+
+// Save edits as downloadable HTML
+document.getElementById("saveEditsBtn").addEventListener("click",function(){
+  saveEdits();
+  // Clear dynamically-rendered containers so they don't double on reload
+  var _pins=document.getElementById("pins"),_tl=document.getElementById("tl");
+  var _pD1=document.getElementById("pD1"),_pD2=document.getElementById("pD2");
+  var _bak={pins:_pins?_pins.innerHTML:"",tl:_tl?_tl.innerHTML:"",pD1:_pD1?_pD1.innerHTML:"",pD2:_pD2?_pD2.innerHTML:""};
+  if(_pins)_pins.innerHTML="";if(_tl)_tl.innerHTML="";if(_pD1)_pD1.innerHTML="";if(_pD2)_pD2.innerHTML="";
+  var html=document.documentElement.outerHTML;
+  // Restore live DOM
+  if(_pins)_pins.innerHTML=_bak.pins;if(_tl)_tl.innerHTML=_bak.tl;if(_pD1)_pD1.innerHTML=_bak.pD1;if(_pD2)_pD2.innerHTML=_bak.pD2;
+  // Build edited stops with done states baked in
+  var clean=S.map(function(s){
+    var o={};for(var k in s){if(k!=="_done")o[k]=s[k]}
+    if(s._done&&s._done.some(function(d){return d}))o._baked_done=s._done;
+    return o;
+  });
+  var json=JSON.stringify(clean);
+  // Find var S=[...]; by counting bracket depth
+  var sStart=html.indexOf("var S=[");
+  if(sStart===-1){alert("Save error");return}
+  var depth=0,sEnd=-1;
+  for(var p=sStart+5;p<html.length;p++){
+    if(html[p]==="[")depth++;
+    if(html[p]==="]")depth--;
+    if(depth===0){sEnd=p+1;break}
+  }
+  // Skip trailing semicolon
+  if(html[sEnd]===";")sEnd++;
+  html=html.substring(0,sStart)+"var S="+json+";"+html.substring(sEnd);
+  // Add init code for baked done states after loadEdits()
+  var initCode="S.forEach(function(s){if(s._baked_done){s._done=s._baked_done;delete s._baked_done}});";
+  var lp=html.indexOf("loadEdits();");
+  if(lp>-1)html=html.substring(0,lp+12)+initCode+html.substring(lp+12);
+  // Download
+  var blob=new Blob(["<!DOCTYPE html>\n<html"+html.substring(html.indexOf("<html")+5)],{type:"text/html;charset=utf-8"});
+  var url=URL.createObjectURL(blob);
+  var a=document.createElement("a");
+  a.href=url;
+  a.download=document.title.replace(/[^a-zA-Z0-9\u4e00-\u9fff·_-]/g,"_")+".html";
+  document.body.appendChild(a);a.click();document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  var t=document.getElementById("saveToast");t.classList.add("show");setTimeout(function(){t.classList.remove("show")},1500);
+});
+</script>
+
+</body></html>
